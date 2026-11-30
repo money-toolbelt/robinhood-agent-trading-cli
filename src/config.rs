@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 /// Binary name: keychain service (`piekstra.rhap`), config dir, env prefix.
 pub const BIN: &str = "rhap";
 /// Repo, for `info`.
-pub const REPO: &str = "piekstra/robinhood-agent-trading-cli";
+pub const REPO: &str = "money-toolbelt/robinhood-agent-trading-cli";
 
 /// The Robinhood Agentic Trading MCP endpoint (JSON-RPC 2.0 over Streamable
 /// HTTP). This is the OAuth *protected resource* and the value passed as the

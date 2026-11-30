@@ -181,7 +181,7 @@ $ claude mcp add rhap -- rhap mcp
 ```
 
 **Claude Desktop.** Run `rhap auth login` in a terminal, then download `rhap-<version>.mcpb` from
-the [latest release](https://github.com/piekstra/robinhood-agent-trading-cli/releases/latest) and
+the [latest release](https://github.com/money-toolbelt/robinhood-agent-trading-cli/releases/latest) and
 open it. It asks for nothing: the bundled `rhap` reads the session your installed `rhap` stored,
 and renews it. On macOS the bundled binary is a different program to the keychain, so its first
 call raises a keychain prompt for each `piekstra.rhap` item it reads; choose **Always Allow**, or
