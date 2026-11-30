@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Please report security issues privately via GitHub's
-[security advisories](https://github.com/piekstra/robinhood-agent-trading-cli/security/advisories/new)
+[security advisories](https://github.com/money-toolbelt/robinhood-agent-trading-cli/security/advisories/new)
 rather than a public issue.
 
 ## Threat model

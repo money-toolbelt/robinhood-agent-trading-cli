@@ -6,8 +6,8 @@ edition = "2021"
 # 1.89: pk-cli-auth (cli-common) needs it for the token-refresh lock.
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/piekstra/robinhood-agent-trading-cli"
-homepage = "https://github.com/piekstra/robinhood-agent-trading-cli"
+repository = "https://github.com/money-toolbelt/robinhood-agent-trading-cli"
+homepage = "https://github.com/money-toolbelt/robinhood-agent-trading-cli"
 authors = ["piekstra"]
 publish = false
 
