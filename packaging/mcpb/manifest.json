@@ -2,9 +2,9 @@
   "manifest_version": "0.3",
   "name": "rhap",
   "display_name": "Robinhood, read only (rhap)",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Read your own Robinhood accounts, portfolio, positions, orders and quotes through the open-source rhap CLI. No tool can place, change or cancel an order.",
-  "long_description": "Ask Claude what your Robinhood accounts hold, what they are worth, what you bought or sold, and where a stock is trading. Five read-only tools: rhap_accounts, rhap_portfolio, rhap_positions, rhap_orders and rhap_quotes. No tool can place, change or cancel an order, exercise an option, move money or change a watchlist; those stay on the rhap command line. The extension asks for nothing: first install the rhap CLI and run `rhap auth login` in a terminal, which stores your session in the OS keychain, and the bundled rhap reads it from there and renews it. That session can also place orders, so treat the machine accordingly; no tool here uses it for that. On macOS the first call asks for keychain access; choose Always Allow. What the tools return (account numbers, balances, holdings and orders) goes to Claude as part of your conversation. Figures are Robinhood's, passed through unchanged, and are not advice. Unofficial; not affiliated with or endorsed by Robinhood.",
+  "long_description": "Ask Claude what your Robinhood accounts hold, what they are worth, what you bought or sold, and where a stock is trading. Five read-only tools: rhap_accounts, rhap_portfolio, rhap_positions, rhap_orders and rhap_quotes. No tool can place, change or cancel an order, exercise an option, move money or change a watchlist; those stay on the rhap command line. The extension asks for one thing, the rhap profile (one Robinhood sign-in) it reads: first install the rhap CLI, add a profile with `rhap profiles add <NAME>` (or name the sign-in an earlier rhap kept with `rhap profiles adopt <NAME>`) and run `rhap --profile <NAME> auth login` in a terminal, which stores the session on this machine, and the bundled rhap reads it from there and renews it. That session can also place orders, so treat the machine accordingly; no tool here uses it for that. On macOS the first call asks for keychain access; choose Always Allow. What the tools return (account numbers, balances, holdings and orders) goes to Claude as part of your conversation. Figures are Robinhood's, passed through unchanged, and are not advice. Unofficial; not affiliated with or endorsed by Robinhood.",
   "author": {
     "name": "piekstra",
     "url": "https://github.com/piekstra"
@@ -23,25 +23,39 @@
     "portfolio",
     "read-only"
   ],
+  "user_config": {
+    "profile": {
+      "type": "string",
+      "title": "rhap profile",
+      "description": "The rhap profile (one Robinhood sign-in) the tools read: a name from `rhap profiles list`.",
+      "required": true
+    }
+  },
   "server": {
     "type": "binary",
     "entry_point": "server/rhap",
     "mcp_config": {
       "command": "${__dirname}/server/rhap",
       "args": [
-        "mcp"
+        "mcp",
+        "--profile",
+        "${user_config.profile}"
       ],
       "platform_overrides": {
         "win32": {
           "command": "${__dirname}/server/rhap.exe",
           "args": [
-            "mcp"
+            "mcp",
+            "--profile",
+            "${user_config.profile}"
           ]
         },
         "linux": {
           "command": "${__dirname}/server/linux/rhap",
           "args": [
-            "mcp"
+            "mcp",
+            "--profile",
+            "${user_config.profile}"
           ]
         }
       }

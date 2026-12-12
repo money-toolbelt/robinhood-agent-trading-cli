@@ -13,8 +13,12 @@ OAuth 2.1 + PKCE and can **read** across the owner's linked accounts and
 **place/cancel orders** on the funded Agentic account — with **real money and no
 sandbox**. The things worth protecting:
 
-- **The OAuth token bundle** — access token, refresh token, expiry — stored in
-  the OS keychain under service `piekstra.rhap`, entry `tokens`. The access
+- **The OAuth token bundle** — access token, refresh token, expiry — one per
+  profile (one Robinhood sign-in each). A profile added with `rhap profiles add`
+  keeps it in rhap's vault (`~/.config/rhap/vault/`, owner-only files sealed with
+  XChaCha20-Poly1305 under a random key kept in the keychain as `piekstra.rhap` /
+  `vault-key`); the profile that adopted the sign-in from before profiles keeps
+  reading the keychain item `piekstra.rhap` / `tokens`. The access
   token is a bearer credential: anyone holding it can read the accounts and
   place orders on the Agentic account until it expires. The refresh token is
   worse, because it mints new access tokens without re-authenticating. Read at
@@ -25,12 +29,16 @@ sandbox**. The things worth protecting:
 - **The OAuth `client_id`** from dynamic client registration is a **public**
   identifier of the app, not a secret (the server is a public OAuth client —
   `token_endpoint_auth_methods_supported: ["none"]`). It lives in `config.json`
-  by design.
+  by design, under the profile it belongs to.
 
-`~/.config/rhap/token-refresh.lock` is an empty file that holds no secret. `rhap`
-processes lock it while renewing the session, so two copies do not renew at the
+`~/.config/rhap/token-refresh.lock` (and `token-refresh.<profile>.lock` for a profile added since
+profiles) is an empty file that holds no secret. `rhap` processes lock it while renewing that
+profile's session, so two copies do not renew at the
 same time. That holds once every copy sharing the keychain item is 0.3.2 or later,
 including a process not yet restarted; docs/api.md §3 has what a 0.3.1 copy does.
+
+Every command that uses a sign-in names its profile with `--profile <NAME>`; there is no default
+profile, so a command cannot act on a sign-in its caller did not name.
 
 The account is identifying and is **never hardcoded**. It is also never ambient:
 any account-scoped command (`positions list`, `orders list`, `order place`,
@@ -71,7 +79,8 @@ A tool reaches Robinhood only through a closed list of eleven tools its catalog 
 read-only. Tests hold every definition and every request the real client sends to that list. The
 three guards above are not what stops an order here: there is no path to one.
 
-The session itself can place orders. It is read from the keychain once per tool call and held
+The server acts for the one profile it was started with (`rhap mcp --profile <NAME>`). The session
+itself can place orders. It is read once per tool call and held
 only for that call, and renewed the same way the command line renews it. Listing the tools touches
 no credential. Robinhood's `guide` beside a result, advice for a model that can trade, is left out.
 
@@ -111,14 +120,16 @@ There is **no paper/sandbox endpoint** for the Agentic MCP. A non-dry-run
 
 ## Handling the credential safely
 
-`rhap auth login` performs the browser OAuth flow and stores the token bundle.
+`rhap --profile <NAME> auth login` performs the browser OAuth flow and stores the profile's token
+bundle.
 For rotation or headless setup, pipe a token bundle from a password manager
 rather than typing it:
 
 ```console
-$ op read 'op://Private/rhap/token-bundle' | rhap auth set-credential --stdin --overwrite
+$ op read 'op://Private/rhap/token-bundle' | rhap --profile <NAME> auth set-credential --stdin --overwrite
 ```
 
-`rhap auth logout` clears the session; `--forget` also drops the stored config
-(the OAuth client id) and the connector token. A running `rhap mcp --http` keeps its connector
+`rhap --profile <NAME> auth logout` clears that profile's session; `--forget` also drops its OAuth
+client id and the connector token. `rhap profiles remove <NAME>` removes the profile and its
+sign-in. A running `rhap mcp --http` keeps its connector
 token until it stops, and it prints what it could not reach.

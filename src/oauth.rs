@@ -11,7 +11,7 @@
 //! The pure pieces — PKCE, the authorization URL, callback parsing, token
 //! parsing — are unit-tested offline. The browser round trip
 //! ([`LoopbackListener`]) and the token/registration POSTs run only when the
-//! owner invokes `rhap auth login`; they are never exercised by the test suite.
+//! owner invokes `rhap --profile <NAME> auth login`; they are never exercised by the test suite.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -109,7 +109,7 @@ pub fn code_from_callback(target: &str, expected_state: &str) -> Result<String, 
     if state != expected_state {
         return Err(CliError::Auth(
             "the OAuth `state` did not match — refusing the callback as a possible CSRF; \
-             run `rhap auth login` again"
+             run `rhap --profile <NAME> auth login` again"
                 .into(),
         ));
     }
@@ -269,12 +269,12 @@ pub fn explain_oauth_error(slug: &str, detail: &str, status: u16) -> String {
     let base = match slug {
         "invalid_grant" => {
             "the authorization code or refresh token was rejected. If this was `auth login`, the \
-             code is single-use and short-lived — run `rhap auth login` for a fresh one. If this \
-             was an automatic refresh, the refresh token is spent — run `rhap auth login` to \
+             code is single-use and short-lived — run `rhap --profile <NAME> auth login` for a fresh one. If this \
+             was an automatic refresh, the refresh token is spent — run `rhap --profile <NAME> auth login` to \
              authorize again."
         }
         "invalid_client" => {
-            "the OAuth client was rejected. Re-register by running `rhap auth login` (dynamic \
+            "the OAuth client was rejected. Re-register by running `rhap --profile <NAME> auth login` (dynamic \
              client registration issues a fresh client id)."
         }
         "invalid_request" => {

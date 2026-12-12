@@ -125,14 +125,22 @@ fn tool_names(list: &Value) -> Vec<&str> {
 
 #[test]
 fn a_client_initializes_lists_and_is_told_what_the_tools_read() {
-    let (command, _) = rhap("reads");
+    let (mut command, config) = rhap("reads");
+    std::fs::write(&config, r#"{"profiles":{"work":{}}}"#).unwrap();
+    command
+        .args(["--config"])
+        .arg(&config)
+        .args(["--profile", "work"]);
     let mut s = Server::start(command);
     let init = s.initialize();
     assert_eq!(init["result"]["serverInfo"]["name"], "rhap", "{init}");
     let instructions = init["result"]["instructions"].as_str().unwrap();
     assert!(instructions.contains("no tool can place, change or cancel"));
     assert!(instructions.contains("not affiliated"));
-    assert!(instructions.contains("`rhap auth login`"), "{instructions}");
+    assert!(
+        instructions.contains("`rhap --profile work auth login`"),
+        "{instructions}"
+    );
 
     let list = s.request(1, "tools/list", json!({}));
     assert_eq!(tool_names(&list["result"]), TOOLS);
@@ -151,6 +159,30 @@ fn a_client_initializes_lists_and_is_told_what_the_tools_read() {
         assert_eq!(call["result"]["isError"], true, "{args}: {call}");
         assert!(text(&call).starts_with("usage:"), "{args}: {call}");
     }
+}
+
+/// A server started without `--profile` lists its tools, and every call is a usage error
+/// naming the profiles and how to start it, before the keychain is read.
+#[test]
+fn a_server_without_a_profile_lists_tools_and_refuses_each_call() {
+    let (mut command, config) = rhap("noprofile");
+    std::fs::write(&config, r#"{"profiles":{"home":{},"work":{}}}"#).unwrap();
+    command.args(["--config"]).arg(&config);
+    let mut s = Server::start(command);
+    let init = s.initialize();
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains("`rhap --profile <NAME> auth login`"),
+        "{instructions}"
+    );
+    let list = s.request(1, "tools/list", json!({}));
+    assert_eq!(tool_names(&list["result"]), TOOLS);
+    let call = s.call(2, "rhap_accounts", json!({}));
+    assert_eq!(call["result"]["isError"], true, "{call}");
+    let said = text(&call);
+    assert!(said.starts_with("usage:"), "{call}");
+    assert!(said.contains("profiles: home, work"), "{call}");
+    assert!(said.contains("rhap mcp --profile <NAME>"), "{call}");
 }
 
 /// An order is not a tool, however it is asked for.

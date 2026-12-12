@@ -74,27 +74,37 @@ endef
 # exercised through `--dry-run`, which builds and prints the JSON-RPC request
 # without a keychain read or a network call. Keychain/MCP behaviour is covered
 # by dogfooding the installed binary, not by the offline gate.
+# The session commands run as profile `smoke` from a scratch config, with a
+# scratch HOME so the vault and the token-refresh lock are never the owner's.
+# Nothing here signs in: every write is a --dry-run, which reads no session.
+SMOKE_DIR := target/smoke
+SMOKE_BARE := HOME=$(CURDIR)/$(SMOKE_DIR) RHAP_KEYCHAIN_SERVICE=rhap-smoke ./target/release/$(BIN) --config $(SMOKE_DIR)/config.json
+SMOKE := $(SMOKE_BARE) --profile smoke
+
 smoke: release
+	@mkdir -p $(SMOKE_DIR) && printf '{"profiles":{"smoke":{}}}\n' > $(SMOKE_DIR)/config.json
+	$(SMOKE_BARE) quotes get SAMPL > /dev/null 2>&1; test $$? -eq 2   # no --profile: exit 2 before any keychain or network
 	./target/release/$(BIN) --version
 	./target/release/$(BIN) --help > /dev/null
 	./target/release/$(BIN) info > /dev/null
+	$(SMOKE_BARE) profiles list --json > /dev/null
 	./target/release/$(BIN) mcp --help > /dev/null
 	./target/release/$(BIN) mcp --list-tools > /dev/null
 	./target/release/$(BIN) metrics list --json > /dev/null
-	! ./target/release/$(BIN) market regime --metric harvest/1 --json > /dev/null 2>&1
-	! ./target/release/$(BIN) ark score --metric harvest/1 --json > /dev/null 2>&1   # a score metric is refused (exit 2) before any network
-	./target/release/$(BIN) order place --account SMOKE --symbol SAMPL --side buy --qty 1 --limit 1.00 --tif day --dry-run --json > /dev/null
-	./target/release/$(BIN) order place --account SMOKE --symbol SAMPL --side sell --qty 0.5 --type market --tif day --dry-run --json > /dev/null
-	./target/release/$(BIN) order place --account SMOKE --symbol SAMPL --side buy --dollar-amount 100.00 --type market --tif day --dry-run --json > /dev/null
-	! ./target/release/$(BIN) order place --account SMOKE --symbol SAMPL --side sell --qty 0.5 --limit 1.00 --tif day --dry-run --json > /dev/null 2>&1   # fractional + limit is refused at argument time, not by a broker 400
-	! ./target/release/$(BIN) order place --account SMOKE --symbol SAMPL --side buy --qty 1 --dollar-amount 100 --type market --tif day --dry-run --json > /dev/null 2>&1   # both sizing fields is a usage error
-	./target/release/$(BIN) order cancel SAMPLE-ORDER-ID --account SMOKE --dry-run --json > /dev/null
-	./target/release/$(BIN) option order place --account SMOKE --quantity 1 --instrument-id INST-1 --position-effect open --side buy --type limit --price 1.00 --dry-run --json > /dev/null
-	./target/release/$(BIN) option order cancel SAMPLE-ORDER-ID --account SMOKE --dry-run --json > /dev/null
+	! $(SMOKE) market regime --metric harvest/1 --json > /dev/null 2>&1
+	! $(SMOKE) ark score --metric harvest/1 --json > /dev/null 2>&1   # a score metric is refused (exit 2) before any network
+	$(SMOKE) order place --account SMOKE --symbol SAMPL --side buy --qty 1 --limit 1.00 --tif day --dry-run --json > /dev/null
+	$(SMOKE) order place --account SMOKE --symbol SAMPL --side sell --qty 0.5 --type market --tif day --dry-run --json > /dev/null
+	$(SMOKE) order place --account SMOKE --symbol SAMPL --side buy --dollar-amount 100.00 --type market --tif day --dry-run --json > /dev/null
+	! $(SMOKE) order place --account SMOKE --symbol SAMPL --side sell --qty 0.5 --limit 1.00 --tif day --dry-run --json > /dev/null 2>&1   # fractional + limit is refused at argument time, not by a broker 400
+	! $(SMOKE) order place --account SMOKE --symbol SAMPL --side buy --qty 1 --dollar-amount 100 --type market --tif day --dry-run --json > /dev/null 2>&1   # both sizing fields is a usage error
+	$(SMOKE) order cancel SAMPLE-ORDER-ID --account SMOKE --dry-run --json > /dev/null
+	$(SMOKE) option order place --account SMOKE --quantity 1 --instrument-id INST-1 --position-effect open --side buy --type limit --price 1.00 --dry-run --json > /dev/null
+	$(SMOKE) option order cancel SAMPLE-ORDER-ID --account SMOKE --dry-run --json > /dev/null
 	./target/release/$(BIN) tools show get_portfolio --json > /dev/null
-	./target/release/$(BIN) order advanced place --account SMOKE --symbol SAMPL --side sell --quantity 10 --take-profit 12.00 --stop-loss 8.00 --dry-run --json > /dev/null
-	./target/release/$(BIN) crypto order place --account 12345 --symbol BTC --side buy --type market --dollar-amount 100.00 --dry-run --json > /dev/null
-	./target/release/$(BIN) alerts create --symbol SAMPL --condition-type price_below --threshold 1.00 --dry-run --json > /dev/null
-	./target/release/$(BIN) call place_equity_order --args '{"account_number":"SMOKE","symbol":"SAMPL","side":"buy","type":"limit"}' --dry-run --json > /dev/null
+	$(SMOKE) order advanced place --account SMOKE --symbol SAMPL --side sell --quantity 10 --take-profit 12.00 --stop-loss 8.00 --dry-run --json > /dev/null
+	$(SMOKE) crypto order place --account 12345 --symbol BTC --side buy --type market --dollar-amount 100.00 --dry-run --json > /dev/null
+	$(SMOKE) alerts create --symbol SAMPL --condition-type price_below --threshold 1.00 --dry-run --json > /dev/null
+	$(SMOKE) call place_equity_order --args '{"account_number":"SMOKE","symbol":"SAMPL","side":"buy","type":"limit"}' --dry-run --json > /dev/null
 
 verify: fmt-check lint test smoke

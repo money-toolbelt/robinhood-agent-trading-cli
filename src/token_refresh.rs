@@ -5,11 +5,12 @@
 //! serialises refresh with `pk_cli_auth`'s [`RefreshLock`] and re-reads the
 //! tokens under it, so only one process spends the refresh token.
 
+use pk_cli_auth::profile::Slot;
 use pk_cli_auth::refresh_lock::RefreshLock;
 use pk_cli_core::CliError;
-use pk_cli_secrets::CredentialStore;
 
 use crate::credential::{self, TokenSet};
+use crate::profiles::Stores;
 
 /// Where the stored token set is read from and written to. The keychain in
 /// production; an in-memory fake in tests, which never touch the keychain.
@@ -18,14 +19,18 @@ pub(crate) trait TokenStore {
     fn write(&mut self, tokens: &TokenSet) -> Result<(), CliError>;
 }
 
-pub(crate) struct KeychainTokens<'a>(pub(crate) &'a CredentialStore);
+/// One profile's stored tokens: its keychain item or its vault entry.
+pub(crate) struct ProfileTokens<'a> {
+    pub(crate) stores: &'a Stores,
+    pub(crate) slot: &'a Slot,
+}
 
-impl TokenStore for KeychainTokens<'_> {
+impl TokenStore for ProfileTokens<'_> {
     fn read(&mut self) -> Result<Option<TokenSet>, CliError> {
-        credential::read_tokens(self.0)
+        credential::read_tokens(self.stores, self.slot)
     }
     fn write(&mut self, tokens: &TokenSet) -> Result<(), CliError> {
-        credential::write_tokens(self.0, tokens)
+        credential::write_tokens(self.stores, self.slot, tokens)
     }
 }
 
@@ -43,6 +48,7 @@ impl TokenStore for KeychainTokens<'_> {
 /// so the order or read that asked for these tokens never started.
 pub(crate) fn current_tokens<S, N, R>(
     store: &mut S,
+    login: &str,
     lock: &RefreshLock,
     now: N,
     refresh: R,
@@ -52,7 +58,7 @@ where
     N: Fn() -> u64,
     R: FnOnce(&TokenSet) -> Result<TokenSet, CliError>,
 {
-    let not_logged_in = || CliError::Auth("not logged in — run `rhap auth login`".into());
+    let not_logged_in = || CliError::Auth(format!("not logged in — run `{login}`"));
     let tokens = store.read()?.ok_or_else(not_logged_in)?;
     if !tokens.access_expired(now()) {
         return Ok(tokens);
@@ -115,6 +121,7 @@ mod tests {
     }
 
     const NOW: u64 = 10_000;
+    const LOGIN: &str = "rhap --profile work auth login";
 
     #[test]
     fn a_valid_token_is_used_without_the_lock_or_a_refresh() {
@@ -124,7 +131,7 @@ mod tests {
             written: vec![],
         };
         let lock = scratch_lock("valid");
-        let t = current_tokens(&mut s, &lock, || NOW, |_| panic!("no refresh")).unwrap();
+        let t = current_tokens(&mut s, LOGIN, &lock, || NOW, |_| panic!("no refresh")).unwrap();
         assert_eq!(t.access_token, "live");
         assert_eq!(s.served, 1);
         assert!(
@@ -147,6 +154,7 @@ mod tests {
         };
         let t = current_tokens(
             &mut s,
+            LOGIN,
             &scratch_lock("reread"),
             || NOW,
             |_| panic!("the re-read token is fresh; refreshing would spend a rotated token"),
@@ -166,6 +174,7 @@ mod tests {
         };
         let t = current_tokens(
             &mut s,
+            LOGIN,
             &scratch_lock("refresh"),
             || NOW,
             |stale| {
@@ -187,14 +196,28 @@ mod tests {
             served: 0,
             written: vec![],
         };
-        let e = current_tokens(&mut s, &scratch_lock("out1"), || NOW, |_| unreachable!());
-        assert_eq!(e.unwrap_err().exit_code(), 3);
+        let e = current_tokens(
+            &mut s,
+            LOGIN,
+            &scratch_lock("out1"),
+            || NOW,
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(e.exit_code(), 3);
+        assert!(e.to_string().contains(LOGIN), "{e}");
         let mut s = Scripted {
             reads: vec![Some(tokens("stale", NOW - 1)), None],
             served: 0,
             written: vec![],
         };
-        let e = current_tokens(&mut s, &scratch_lock("out2"), || NOW, |_| unreachable!());
+        let e = current_tokens(
+            &mut s,
+            LOGIN,
+            &scratch_lock("out2"),
+            || NOW,
+            |_| unreachable!(),
+        );
         assert_eq!(e.unwrap_err().exit_code(), 3);
     }
 
@@ -233,6 +256,7 @@ mod tests {
                     start.wait();
                     current_tokens(
                         &mut store,
+                        LOGIN,
                         &RefreshLock::at(lock),
                         || NOW,
                         |_| {
@@ -265,6 +289,7 @@ mod tests {
         lock.hold(|| {
             let err = current_tokens(
                 &mut s,
+                LOGIN,
                 &lock.clone().wait_at_most(Duration::from_millis(100)),
                 || NOW,
                 |_| panic!("no refresh without the lock"),

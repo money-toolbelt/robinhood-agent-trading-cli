@@ -1042,12 +1042,73 @@ fn stub() -> (String, Seen) {
     (url, seen)
 }
 
-fn live(url: String, dir: &std::path::Path) -> RhapTools<Live> {
+/// A config holding the one profile `work`.
+fn work_config(dir: &std::path::Path) -> ConfigStore {
     let store = ConfigStore::new("rhap").with_override(Some(dir.join("config.json")));
+    let mut cfg = Config::default();
+    cfg.profiles
+        .add(pk_cli_config::profile::ProfileName::parse("work").unwrap());
+    store.save(&cfg).unwrap();
+    store
+}
+
+fn live(url: String, dir: &std::path::Path) -> RhapTools<Live> {
     RhapTools::new(Live {
-        store,
-        connect: Box::new(move |_| McpClient::new(&url, "dummy-access-token", false)),
+        store: work_config(dir),
+        profile: Some("work".into()),
+        connect: Box::new(move |profile| {
+            assert_eq!(profile.name.as_str(), "work");
+            McpClient::new(&url, "dummy-access-token", false)
+        }),
     })
+}
+
+/// Stores no test can read anything from: an in-memory keychain and a vault in `dir`.
+fn empty_stores(dir: &std::path::Path) -> Stores {
+    Stores {
+        keychain: Box::new(pk_cli_auth::vault::MemoryKeys::new()),
+        vault: pk_cli_auth::vault::Vault::new(
+            pk_cli_auth::vault::MemoryKeys::new(),
+            dir.join("vault"),
+        ),
+    }
+}
+
+/// A server started without `--profile`, or for one that is not configured, lists its tools
+/// and refuses every call before it reads anything, naming the profiles and how to start it.
+#[test]
+fn a_server_without_a_configured_profile_lists_tools_and_refuses_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    for (given, says) in [
+        (None, "started without `--profile`"),
+        (Some("home"), "profile `home`, which is not configured"),
+    ] {
+        let t = RhapTools::new(Live {
+            store: work_config(dir.path()),
+            profile: given.map(str::to_string),
+            connect: Box::new(|_| panic!("this read the session")),
+        });
+        assert_eq!(tools_list_json(&t)["tools"].as_array().unwrap().len(), 5);
+        let text = error_text(&call(&t, ACCOUNTS_TOOL, json!({})));
+        assert!(text.starts_with("usage:"), "{text}");
+        assert!(text.contains(says), "{text}");
+        assert!(text.contains("profiles: work"), "{text}");
+        assert!(text.contains("rhap mcp --profile <NAME>"), "{text}");
+        assert!(text.contains("calling again will not help"), "{text}");
+    }
+}
+
+#[test]
+fn the_instructions_name_the_profiles_sign_in() {
+    let t = tools().signing_in_as(Some("work"));
+    let text = pk_cli_mcp::instructions(&t);
+    assert!(text.contains("`rhap --profile work auth login`"), "{text}");
+    let t = tools().signing_in_as(None);
+    let text = pk_cli_mcp::instructions(&t);
+    assert!(
+        text.contains("`rhap --profile <NAME> auth login`"),
+        "{text}"
+    );
 }
 
 /// The whole surface over the real client: every request any tool sends.
@@ -1103,8 +1164,8 @@ fn every_request_any_tool_sends_is_a_read_the_catalog_allows() {
 fn a_broken_config_is_one_calls_error_and_names_no_path() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConfigStore::new("rhap").with_override(Some(dir.path().join("config.json")));
-    let creds = CredentialStore::for_binary("rhap-test-never-read");
-    let t = RhapTools::new(Live::new(store, creds, false));
+    let stores = empty_stores(dir.path());
+    let t = RhapTools::new(Live::new(store, stores, Some("work".into()), false));
     std::fs::write(dir.path().join("config.json"), "{not json").unwrap();
     assert_eq!(tools_list_json(&t)["tools"].as_array().unwrap().len(), 5);
     let text = error_text(&call(&t, ACCOUNTS_TOOL, json!({})));

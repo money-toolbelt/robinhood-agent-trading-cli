@@ -61,19 +61,30 @@ fn the_manifest_lists_exactly_the_served_tools() {
     assert_eq!(listed, served);
 }
 
-/// The extension asks for nothing and passes nothing: a token expires, so it would not last in
-/// a settings form. The binary reads what `rhap auth login` stored in the OS keychain.
+/// The extension asks for one setting, the profile, and passes it as `mcp --profile`; never a
+/// credential: a token expires, so it would not last in a settings form. The binary reads what
+/// `rhap --profile <NAME> auth login` stored.
 #[test]
-fn every_platform_runs_mcp_with_no_credential_in_its_config() {
+fn every_platform_runs_mcp_for_a_profile_with_no_credential_in_its_config() {
     let m = manifest();
-    assert!(m.get("user_config").is_none(), "no settings to fill in");
+    let user_config = m["user_config"].as_object().expect("user_config");
+    assert_eq!(
+        user_config.keys().collect::<Vec<_>>(),
+        ["profile"],
+        "the profile and nothing else"
+    );
+    assert_eq!(m["user_config"]["profile"]["required"], true);
     let config = &m["server"]["mcp_config"];
     let mut configs = vec![config.clone()];
     for os in ["win32", "linux"] {
         configs.push(config["platform_overrides"][os].clone());
     }
     for c in &configs {
-        assert_eq!(c["args"], json!(["mcp"]), "{c}");
+        assert_eq!(
+            c["args"],
+            json!(["mcp", "--profile", "${user_config.profile}"]),
+            "{c}"
+        );
         assert!(
             c["command"]
                 .as_str()
@@ -84,7 +95,8 @@ fn every_platform_runs_mcp_with_no_credential_in_its_config() {
         assert!(c.get("env").is_none(), "{c}");
     }
     let text = m["long_description"].as_str().unwrap();
-    assert!(text.contains("rhap auth login"), "{text}");
+    assert!(text.contains("rhap --profile <NAME> auth login"), "{text}");
+    assert!(text.contains("rhap profiles adopt <NAME>"), "{text}");
     assert!(
         text.contains("No tool can place, change or cancel"),
         "{text}"
