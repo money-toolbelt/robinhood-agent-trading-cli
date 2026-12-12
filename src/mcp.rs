@@ -280,7 +280,7 @@ impl McpClient {
 
         if status == 401 || status == 403 {
             return Err(CliError::Auth(
-                "the MCP server rejected the access token (HTTP 401/403) — run `rhap auth login`"
+                "the MCP server rejected the access token (HTTP 401/403) — run `rhap --profile <NAME> auth login`"
                     .into(),
             ));
         }

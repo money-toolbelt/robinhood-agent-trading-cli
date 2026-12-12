@@ -1,7 +1,7 @@
 [package]
 name = "robinhood-agent-trading-cli"
 description = "Deterministic passthrough CLI for Robinhood's official Agentic Trading MCP server (piekstra-cli/1). Write-capable: dry-run + confirm."
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 # 1.89: pk-cli-auth (cli-common) needs it for the token-refresh lock.
 rust-version = "1.89"
@@ -16,12 +16,12 @@ name = "rhap"
 path = "src/main.rs"
 
 [dependencies]
-pk-cli-core = { git = "https://github.com/piekstra/cli-common", tag = "v0.28.0", features = ["reqwest"] }
-pk-cli-secrets = { git = "https://github.com/piekstra/cli-common", tag = "v0.28.0" }
-pk-cli-config = { git = "https://github.com/piekstra/cli-common", tag = "v0.28.0" }
-pk-cli-auth = { git = "https://github.com/piekstra/cli-common", tag = "v0.28.0" }
-pk-cli-http = { git = "https://github.com/piekstra/cli-common", tag = "v0.28.0" }
-pk-cli-mcp = { git = "https://github.com/piekstra/cli-common", tag = "v0.28.0", features = ["stdio", "http"] }
+pk-cli-core = { git = "https://github.com/piekstra/cli-common", tag = "v0.49.0", features = ["reqwest"] }
+pk-cli-secrets = { git = "https://github.com/piekstra/cli-common", tag = "v0.49.0" }
+pk-cli-config = { git = "https://github.com/piekstra/cli-common", tag = "v0.49.0" }
+pk-cli-auth = { git = "https://github.com/piekstra/cli-common", tag = "v0.49.0" }
+pk-cli-http = { git = "https://github.com/piekstra/cli-common", tag = "v0.49.0" }
+pk-cli-mcp = { git = "https://github.com/piekstra/cli-common", tag = "v0.49.0", features = ["stdio", "http"] }
 schemars = "1"
 
 clap = { version = "4", features = ["derive", "env"] }
@@ -39,7 +39,7 @@ base64 = "0.22"
 rand = "0.8"
 
 [dev-dependencies]
-pk-cli-mcp = { git = "https://github.com/piekstra/cli-common", tag = "v0.28.0", features = ["test-util"] }
+pk-cli-mcp = { git = "https://github.com/piekstra/cli-common", tag = "v0.49.0", features = ["test-util"] }
 assert_cmd = "2"
 tempfile = "3"
 predicates = "3"

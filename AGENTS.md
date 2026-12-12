@@ -17,7 +17,7 @@ identity the keychain trusts (audit 2026-09-23, security #5), so rhap removed
 it; a new binary comes from `make install` with the owner present. rhap's family
 row is not in cli-common's `conformance.md`; this paragraph is the record of the
 deviation, and its MCP row points back here. Shared behavior comes from the `pk-cli-*` crates
-pinned to tag **v0.28.0** — reuse before writing (output, dates, `RangeArgs`, keychain,
+pinned to tag **v0.49.0** — reuse before writing (output, dates, `RangeArgs`, keychain,
 config, the JWT `token` helpers, `RefreshLock`).
 
 ## Write-capable — the single most important fact
@@ -39,6 +39,26 @@ there is no sandbox**. Three guards, all enforced in code:
 
 **Never send a live order** — not to test, not to verify a guessed schema. If a
 future change needs to, that is the owner's call, at the owner's hand.
+
+## Profiles: `--profile` is required, with no default
+
+Every command that uses a Robinhood sign-in takes the global `--profile <NAME>`
+(cli-common DESIGN.md §2.5), checked by `Profile::require` in `src/profiles.rs`
+before validation, the keychain or the network. There is **no** default profile,
+**no** `RHAP_PROFILE`, **no** config value, and a lone profile is never picked.
+Without it a command exits 2 listing the profiles. Exempt: `--help`, `--version`,
+`info`, `completions`, `profiles …`, `metrics list`, `tools show`, `config path|show`,
+and `mcp`'s tool listing. Every MCP-calling command needs it, market data included:
+Robinhood's agentic server answers nothing without a sign-in.
+
+A profile's token bundle is where `pk_cli_auth::profile::Slot` says: the keychain
+item `piekstra.rhap` / `tokens` for the profile that adopted the pre-profiles
+sign-in (`rhap profiles adopt <NAME>`; never rename that item, it would cost a new
+Always Allow), else the vault entry `<profile>/tokens`. The client id is per profile
+(`config::Settings`); the adopted profile falls back to the top-level `client_id`.
+`rhap mcp --profile <NAME>` serves one profile; started without it, every call is a
+usage error. A profile picks the sign-in, never the account: `--account` stays
+required per operation.
 
 ## `rhap mcp` serves reads only
 
@@ -70,8 +90,9 @@ JSON-RPC/SSE handling, order-argument building, token parsing) are unit-tested;
 | Path | Owns |
 | --- | --- |
 | `src/main.rs` | clap tree, dispatch, early argument validation, exit codes |
-| `src/config.rs` | constants + non-secret settings (public client id; the no-ambient-account rule) |
-| `src/credential.rs` | the `TokenSet` and its keychain storage |
+| `src/config.rs` | constants + non-secret settings (profiles, the per-profile client id; the no-ambient-account rule) |
+| `src/profiles.rs` | `--profile` resolution, where a profile's tokens and lock are, and the `profiles` command's `ProfileHost` |
+| `src/credential.rs` | the `TokenSet` and its storage in the profile's slot (keychain or vault) |
 | `src/token_refresh.rs` | cross-process refresh: `pk_cli_auth`'s `RefreshLock` on `token-refresh.lock`, re-read, refresh only if still expired |
 | `src/catalog.rs` | the embedded tool catalog and the read / review / write classification (`readOnlyHint`) |
 | `src/discovery.rs` | OAuth metadata discovery (RFC 9728 + 8414) |
@@ -91,11 +112,14 @@ JSON-RPC/SSE handling, order-argument building, token parsing) are unit-tested;
   6 confirmation required.
 - **Validate args before touching keychain or network**, so `--help`, bad
   input, and a write-verb typo never prompt, hang, or hit the provider.
-- **Secrets only** from the OS keychain (`piekstra.rhap`), stdin, or a named env
-  var — never argv, never a file, never a log. The token is the one secret; the
+- **Secrets only** from the OS keychain (`piekstra.rhap`), rhap's vault (sealed
+  under that keychain's key), stdin, or a named env var — never argv, never a
+  plain file, never a log. The token is the one secret; the
   OAuth `client_id` is a public identifier and lives in config.
-- **The account is required per-operation — never ambient (hard rule).** Auth is
-  global (keychain), but any command that acts on a specific account
+- **The profile is required — never defaulted (hard rule).** See "Profiles"
+  above. Never add a default profile, an env var, or a lone-profile pick.
+- **The account is required per-operation — never ambient (hard rule).** The
+  profile picks the sign-in, but any command that acts on a specific account
   (`positions list`, `orders list`, `order place`, `order cancel`) takes a
   **required `--account <ID>`** on that invocation. There is **no** global
   `--account`, **no** `RHAP_ACCOUNT` env var, **no** `config` key, and **no**

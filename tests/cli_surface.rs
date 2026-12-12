@@ -1,6 +1,7 @@
 //! Black-box tests over the built `rhap` binary. Fully offline: nothing here
 //! reaches the network or the live MCP, and every test that could read the
-//! keychain is either config-isolated or opt-in.
+//! keychain runs under a scratch `HOME` and keychain service, as a profile whose
+//! tokens would be in an empty scratch vault, so it reads no keychain item.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -9,38 +10,58 @@ use assert_cmd::prelude::*;
 use predicates::prelude::*;
 use predicates::str::contains;
 
-/// Tests that reach the OS keychain are opt-in.
-///
-/// On macOS `cargo test` rebuilds an ad-hoc-signed binary each run, which the OS
-/// treats as a new code identity — so a keychain read can raise a permission
-/// dialog. On Linux CI there is no D-Bus session, so the keyring backend errors
-/// (exit 1) instead of reporting "no entry" (exit 3). Neither is a CLI bug and
-/// neither belongs in an offline gate. Run them with
-/// `RHAP_TEST_KEYCHAIN=1 cargo test`.
-fn keychain_tests_enabled() -> bool {
-    std::env::var("RHAP_TEST_KEYCHAIN").as_deref() == Ok("1")
-}
-
 fn rhap() -> Command {
     Command::cargo_bin("rhap").expect("binary builds")
 }
 
-/// A throwaway config path so a test never reads the developer's real config.
-fn scratch_config(tag: &str) -> PathBuf {
+/// A throwaway directory for one test: its config, and the `HOME` the vault
+/// and the token-refresh lock live under.
+fn scratch_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("rhap-test-{}-{tag}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    dir.join("config.json")
+    dir
 }
 
-/// Run with an isolated config and no ambient account selection.
-fn isolated(tag: &str) -> Command {
+/// A throwaway config path so a test never reads the developer's real config.
+fn scratch_config(tag: &str) -> PathBuf {
+    scratch_dir(tag).join("config.json")
+}
+
+/// The test's config, holding `body` when the test first makes it (a test
+/// that runs twice under one tag sees what the first run stored), under a scratch `HOME` and a keychain
+/// service of its own, so nothing reaches the developer's config, vault or
+/// keychain items.
+fn with_config(tag: &str, body: &str) -> Command {
+    let dir = scratch_dir(tag);
+    let config = dir.join("config.json");
+    if !config.exists() {
+        std::fs::write(&config, body).expect("config");
+    }
     let mut c = rhap();
-    c.arg("--config").arg(scratch_config(tag));
+    c.arg("--config").arg(&config);
+    c.env("HOME", &dir);
+    c.env("RHAP_KEYCHAIN_SERVICE", format!("rhap-test-{tag}"));
     c.env_remove("RHAP_ACCOUNT");
+    c.env_remove("RHAP_PROFILE");
     c
 }
 
+/// Run as profile `work` (signed in since profiles, so its tokens would be in
+/// the scratch vault, which is empty), with an isolated config and no ambient
+/// account selection.
+fn isolated(tag: &str) -> Command {
+    let mut c = with_config(tag, r#"{"profiles":{"work":{}}}"#);
+    c.args(["--profile", "work"]);
+    c
+}
+
+/// Like [`isolated`], with no `--profile`.
+fn unprofiled(tag: &str) -> Command {
+    with_config(tag, r#"{"profiles":{"home":{},"work":{}}}"#)
+}
+
 const GROUPS: &[&str] = &[
+    "profiles",
     "auth",
     "mcp",
     "tools",
@@ -539,28 +560,46 @@ fn json_errors_use_the_family_error_dto() {
     assert!(v["error"]["message"].is_string());
 }
 
-/// `config` round-trips the client_id key without any keychain or network.
+/// `config set` stores the client id under the profile, without any keychain
+/// or network; `config show` shows that profile's settings with `--profile`
+/// and the whole file without it.
 #[test]
 fn config_roundtrips_the_client_id_key() {
-    let cfg = scratch_config("configset");
-    let _ = std::fs::remove_file(&cfg);
-
-    rhap()
-        .arg("--config")
-        .arg(&cfg)
+    isolated("configset")
         .args(["config", "set", "client_id", "sample-client-id-000000"])
         .assert()
         .success();
 
-    let out = rhap()
-        .arg("--config")
-        .arg(&cfg)
+    let out = isolated("configset")
         .args(["config", "show", "--json"])
         .assert()
         .success();
     let v: serde_json::Value =
         serde_json::from_slice(&out.get_output().stdout).expect("config show emits JSON");
     assert_eq!(v["client_id"], "sample-client-id-000000");
+
+    let out = rhap()
+        .arg("--config")
+        .arg(scratch_config("configset"))
+        .args(["config", "show", "--json"])
+        .assert()
+        .success();
+    let v: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(
+        v["profiles"]["work"]["client_id"],
+        "sample-client-id-000000"
+    );
+    assert!(v.get("client_id").is_none(), "{v}");
+}
+
+/// `config set` changes one profile's settings, so it needs `--profile`.
+#[test]
+fn config_set_needs_a_profile() {
+    unprofiled("confignoprofile")
+        .args(["config", "set", "client_id", "sample-client-id-000000"])
+        .assert()
+        .code(2)
+        .stderr(contains("--profile"));
 }
 
 #[test]
@@ -654,13 +693,12 @@ fn account_scoped_commands_require_the_account_flag() {
 /// fallback (the wrong-account hazard under a stale exported var).
 #[test]
 fn no_env_account_fallback() {
-    rhap()
-        .arg("--config")
-        .arg(scratch_config("noenvfallback"))
+    isolated("noenvfallback")
         .env("RHAP_ACCOUNT", "SAMPLE01")
         .args(["positions", "list"])
         .assert()
-        .code(2);
+        .code(2)
+        .stderr(contains("--account"));
 }
 
 /// Nothing on the account-scoped path consults a stored config account either:
@@ -668,21 +706,16 @@ fn no_env_account_fallback() {
 /// command still demands `--account`.
 #[test]
 fn no_config_account_fallback() {
-    let cfg = scratch_config("noconfigfallback");
-    // Write a config that includes a stray `account` — the loader ignores
-    // unknown fields, and no code path reads one.
-    std::fs::write(
-        &cfg,
-        r#"{"account":"SAMPLE01","client_id":"sample-client-id-000000"}"#,
+    // A config that includes a stray `account` — the loader ignores unknown
+    // fields, and no code path reads one.
+    with_config(
+        "noconfigfallback",
+        r#"{"account":"SAMPLE01","profiles":{"work":{"account":"SAMPLE01","client_id":"sample-client-id-000000"}}}"#,
     )
-    .expect("write config");
-    rhap()
-        .arg("--config")
-        .arg(&cfg)
-        .env_remove("RHAP_ACCOUNT")
-        .args(["positions", "list"])
-        .assert()
-        .code(2);
+    .args(["--profile", "work", "positions", "list"])
+    .assert()
+    .code(2)
+    .stderr(contains("--account"));
 }
 
 // ------------------------------------------------------------- option surface
@@ -1089,14 +1122,187 @@ fn no_color_in_the_environment_never_fails_a_command() {
 /// panic, not report empty data. Opt-in because it reads the keychain.
 #[test]
 fn a_read_without_a_session_is_an_auth_error() {
-    if !keychain_tests_enabled() {
-        return;
-    }
+    // Profile `work` keeps its tokens in the scratch vault, which is empty: the
+    // read finds no entry, so it reads no keychain item.
     isolated("noauth")
         .args(["accounts", "list"])
         .assert()
         .code(3)
-        .stderr(contains("auth login"));
+        .stderr(contains("rhap --profile work auth login"));
+}
+
+// ------------------------------------------------------------------ profiles
+
+/// Every command that uses a sign-in, without `--profile`.
+const NEEDS_PROFILE: &[&[&str]] = &[
+    &["auth", "login", "--no-open"],
+    &["auth", "status"],
+    &["auth", "logout"],
+    &["auth", "set-credential", "--stdin"],
+    &["tools", "list"],
+    &["accounts", "list"],
+    &["positions", "list", "--account", "SAMPLE01"],
+    &["orders", "list", "--account", "SAMPLE01"],
+    &["quotes", "get", "SAMPL"],
+    &["option", "positions", "list", "--account", "SAMPLE01"],
+    &["option", "orders", "list", "--account", "SAMPLE01"],
+    &["option", "instruments", "list", "--ids", "INST-1"],
+    &["portfolio", "get", "--account", "SAMPLE01"],
+    &["market", "regime", "--metric", "regime/1"],
+    &["news", "get", "--symbol", "SAMPL"],
+    &["search", "SAMPL"],
+    &["call", "get_accounts", "--dry-run"],
+    &[
+        "order",
+        "place",
+        "--account",
+        "SAMPLE01",
+        "--symbol",
+        "SAMPL",
+        "--side",
+        "buy",
+        "--qty",
+        "1",
+        "--limit",
+        "1.00",
+        "--tif",
+        "day",
+        "--dry-run",
+    ],
+    &[
+        "order",
+        "cancel",
+        "SAMPLE-ORDER-ID",
+        "--account",
+        "SAMPLE01",
+        "--dry-run",
+    ],
+    &["config", "set", "client_id", "sample-client-id-000000"],
+    &["config", "unset", "client_id"],
+];
+
+/// Without `--profile` a command that uses a sign-in exits 2 before any
+/// keychain read or request, listing the profiles and how to pass one.
+#[test]
+fn a_command_without_a_profile_exits_2_listing_the_profiles() {
+    for (i, args) in NEEDS_PROFILE.iter().enumerate() {
+        let out = unprofiled(&format!("noprofile{i}"))
+            .args(*args)
+            .assert()
+            .code(2);
+        let err = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+        assert!(err.contains("--profile <NAME>"), "{args:?}: {err}");
+        assert!(err.contains("profiles: home, work"), "{args:?}: {err}");
+        assert!(err.contains("no default profile"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn a_command_without_a_profile_is_a_usage_error_dto_under_json() {
+    let out = unprofiled("noprofilejson")
+        .args(["positions", "list", "--account", "SAMPLE01", "--json"])
+        .assert()
+        .code(2);
+    let v: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["error"]["code"], "usage");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("profiles: home, work"), "{v}");
+}
+
+/// With no profile at all, the error names `profiles add`; a lone profile is
+/// never picked; an unknown or malformed name is refused.
+#[test]
+fn no_profiles_a_lone_profile_and_an_unknown_name_are_all_exit_2() {
+    with_config("noneconfigured", "{}")
+        .args(["quotes", "get", "SAMPL"])
+        .assert()
+        .code(2)
+        .stderr(contains("rhap profiles add <NAME>"));
+    with_config("loneprofile", r#"{"profiles":{"work":{}}}"#)
+        .args(["quotes", "get", "SAMPL"])
+        .assert()
+        .code(2)
+        .stderr(contains("profiles: work"));
+    unprofiled("unknownprofile")
+        .args(["--profile", "family", "quotes", "get", "SAMPL"])
+        .assert()
+        .code(2)
+        .stderr(contains("family"));
+    unprofiled("badprofile")
+        .args(["--profile", "Not A Name", "quotes", "get", "SAMPL"])
+        .assert()
+        .code(2);
+}
+
+/// `RHAP_PROFILE` was never read and is not now.
+#[test]
+fn no_env_profile_fallback() {
+    unprofiled("noenvprofile")
+        .env("RHAP_PROFILE", "work")
+        .args(["quotes", "get", "SAMPL"])
+        .assert()
+        .code(2)
+        .stderr(contains("--profile <NAME>"));
+}
+
+/// The commands that use no sign-in run without `--profile`.
+#[test]
+fn the_exempt_commands_need_no_profile() {
+    let exempt: &[&[&str]] = &[
+        &["--help"],
+        &["--version"],
+        &["info"],
+        &["profiles", "list"],
+        &["completions", "zsh"],
+        &["mcp", "--list-tools"],
+        &["metrics", "list"],
+        &["tools", "show", "get_portfolio"],
+        &["config", "path"],
+        &["config", "show"],
+    ];
+    for (i, args) in exempt.iter().enumerate() {
+        unprofiled(&format!("exempt{i}"))
+            .args(*args)
+            .assert()
+            .success();
+    }
+}
+
+/// `profiles add`, `list`, `rename` and `remove` through the binary, offline:
+/// no profile here has a vault entry, so nothing reads the keychain.
+#[test]
+fn profiles_add_list_rename_and_remove() {
+    let tag = "profilecmds";
+    with_config(tag, "{}")
+        .args(["profiles", "add", "home"])
+        .assert()
+        .success()
+        .stderr(contains("rhap auth login --profile home"));
+    with_config(tag, "{}")
+        .args(["profiles", "add", "home"])
+        .assert()
+        .code(2);
+    with_config(tag, "{}")
+        .args(["profiles", "add", "Bad Name"])
+        .assert()
+        .code(2);
+    with_config(tag, "{}")
+        .args(["profiles", "rename", "home", "family", "--json"])
+        .assert()
+        .success()
+        .stdout(contains(r#""schema": "profile-change/v1""#));
+    let out = with_config(tag, "{}")
+        .args(["profiles", "list", "--json"])
+        .assert()
+        .success();
+    let v: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["schema"], "profile-list/v1");
+    assert_eq!(v["profiles"], serde_json::json!([{"name": "family"}]));
+    // Removing asks first; it cannot ask without a terminal, so nothing changes.
+    with_config(tag, "{}")
+        .args(["profiles", "remove", "family"])
+        .assert()
+        .code(6);
 }
 
 // ------------------------------------------------------------------ metrics

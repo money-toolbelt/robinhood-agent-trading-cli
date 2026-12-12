@@ -1,19 +1,20 @@
 //! `auth` — the OAuth 2.1 + PKCE login, session status, logout, and a raw
-//! token-set write for rotation/headless setup.
+//! token-set write for rotation/headless setup, each for the profile
+//! `--profile` names.
 //!
 //! `login` performs a real browser round trip (see [`crate::oauth`]) and is the
 //! owner's to run; the rest work offline. `status` never spends a request unless
 //! `--verify` is passed.
 
-use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_auth::profile::Slot;
 use pk_cli_auth::{token, AuthMethod, AuthStatus, SetCredentialArgs};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{dates, CliError, CommonArgs};
-use pk_cli_secrets::CredentialStore;
 
-use crate::config::{Config, BIN, MCP_ENDPOINT, SCOPE};
+use crate::config::{Config, Settings, BIN, MCP_ENDPOINT, SCOPE};
 use crate::credential::{self, now_unix, TokenSet};
 use crate::mcp::McpClient;
+use crate::profiles::{Profile, Stores};
 use crate::{discovery, oauth};
 
 /// The inputs `login` needs beyond the global flags.
@@ -37,18 +38,19 @@ pub struct LoginInput {
 pub fn login(
     common: &CommonArgs,
     store: &ConfigStore,
-    creds: &CredentialStore,
+    stores: &Stores,
     mut cfg: Config,
+    profile: &Profile,
     input: &LoginInput,
 ) -> Result<(), CliError> {
-    if credential::read_tokens(creds)?.is_some() && !input.overwrite {
+    if credential::read_tokens(stores, &profile.slot)?.is_some() && !input.overwrite {
         return Err(CliError::Usage(
             "a session is already stored; pass --overwrite to replace it".into(),
         ));
     }
 
     // Before the browser: a stuck or unusable lock must not cost a sign-in.
-    let lock = RefreshLock::for_binary(BIN)?;
+    let lock = profile.lock()?;
     lock.before_signin()?;
 
     let endpoints = discovery::discover(&oauth::discovery_client()?)?;
@@ -69,7 +71,12 @@ pub fn login(
     // Dynamic client registration (RFC 7591): a fresh public client bound to
     // this redirect. The issued id is public and cached for later refreshes.
     let client_id = oauth::register_client(&http, &registration_endpoint, &redirect_uri)?;
-    cfg.client_id = Some(client_id.clone());
+    // The profile's own: another profile's refresh token was issued to its
+    // own client id.
+    let settings = Settings {
+        client_id: Some(client_id.clone()),
+    };
+    cfg.set_settings(&profile.name, &settings)?;
     store.save(&cfg)?;
 
     let pkce = oauth::Pkce::generate();
@@ -107,7 +114,7 @@ pub fn login(
         now_unix(),
     )?;
     // Under the lock, so a refresh in flight cannot overwrite this session.
-    lock.store_signin(|| credential::write_tokens(creds, &tokens))?;
+    lock.store_signin(|| credential::write_tokens(stores, &profile.slot, &tokens))?;
 
     if !input.no_verify {
         // The one cheap read that proves the whole chain works.
@@ -118,17 +125,27 @@ pub fn login(
         }
     }
     if !common.quiet {
-        eprintln!("logged in. Access token stored in the OS keychain (piekstra.rhap).");
+        eprintln!(
+            "logged in as profile `{}`. Tokens stored in {}.",
+            profile.name,
+            where_kept(&profile.slot)
+        );
     }
     Ok(())
 }
 
 /// `auth status` — offline unless `--verify`.
 ///
-/// Reports the *global* session only. It names no account: the account is never
-/// ambient (see `config.rs`), so there is nothing account-scoped to report here.
-pub fn status(common: &CommonArgs, creds: &CredentialStore, verify: bool) -> Result<(), CliError> {
-    let (raw, note) = credential::peek(creds);
+/// Reports the profile's session only. It names no account: the account is
+/// never ambient (see `config.rs`), so there is nothing account-scoped to
+/// report here.
+pub fn status(
+    common: &CommonArgs,
+    stores: &Stores,
+    profile: &Profile,
+    verify: bool,
+) -> Result<(), CliError> {
+    let (raw, note) = credential::peek(stores, &profile.slot);
     let tokens = raw.as_ref().and_then(|s| TokenSet::parse(s.expose()).ok());
     let now = now_unix();
 
@@ -171,7 +188,11 @@ pub fn status(common: &CommonArgs, creds: &CredentialStore, verify: bool) -> Res
             eprintln!("{n}");
         }
         match &tokens {
-            None => eprintln!("no session stored — run `rhap auth login`"),
+            None => eprintln!(
+                "no session stored for profile `{}` — run `{}`",
+                profile.name,
+                profile.command("auth login")
+            ),
             Some(t) if t.access_expired(now) => {
                 eprintln!("access token expired; it refreshes automatically on the next call")
             }
@@ -181,31 +202,41 @@ pub fn status(common: &CommonArgs, creds: &CredentialStore, verify: bool) -> Res
     Ok(())
 }
 
-/// `auth logout` — drop the session; `--forget` also clears the stored config
-/// (the OAuth client id) and the connector token of `rhap mcp --http`.
+/// `auth logout` — drop the profile's session; `--forget` also removes its
+/// settings (the OAuth client id) and the connector token of `rhap mcp
+/// --http`. The profile itself stays; `rhap profiles remove` drops the name.
 pub fn logout(
     common: &CommonArgs,
     store: &ConfigStore,
-    creds: &CredentialStore,
+    stores: &Stores,
+    profile: &Profile,
     forget: bool,
 ) -> Result<(), CliError> {
     // The delete runs with or without the lock; a refresh in flight must not
     // store the session again behind it.
-    RefreshLock::forget_for_binary(BIN, || creds.delete(crate::config::KEYCHAIN_TOKENS))?;
+    profile
+        .lock()?
+        .forget(|| credential::delete_tokens(stores, &profile.slot))?;
     if forget {
+        let mut cfg: Config = store.load()?;
+        cfg.set_settings(&profile.name, &Settings::default())?;
         // Nothing records whether `mcp --new-token` ran, so this is ungated: a keyring that is
-        // not running, or a prompt declined, must not leave the config behind it.
-        let connector = creds.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT);
-        store.clear()?;
+        // not running, or a prompt declined, must not leave the settings behind it.
+        let connector = stores.keychain.delete(pk_cli_mcp::HTTP_TOKEN_ACCOUNT);
+        store.save(&cfg)?;
         connector.map_err(connector_token_stays)?;
         if !common.quiet {
             eprintln!(
-                "session cleared; stored config (client id) removed; any connector token removed"
+                "profile `{}`: session cleared; its client id removed; any connector token removed",
+                profile.name
             );
             eprintln!("{}", pk_cli_mcp::stop_note(BIN));
         }
     } else if !common.quiet {
-        eprintln!("session cleared. The OAuth client id stays in config for the next login.");
+        eprintln!(
+            "profile `{}`: session cleared. Its OAuth client id stays in config for the next login.",
+            profile.name
+        );
     }
     Ok(())
 }
@@ -213,19 +244,28 @@ pub fn logout(
 /// What a failed token delete still leaves true. Nothing, if `mcp --new-token` never ran here.
 fn connector_token_stays(failure: CliError) -> CliError {
     CliError::Keychain(format!(
-        "the session and config are cleared, but the connector token of `{BIN} mcp --http` could \
-         not be removed, if there is one: {failure}"
+        "the session and settings are cleared, but the connector token of `{BIN} mcp --http` \
+         could not be removed, if there is one: {failure}"
     ))
 }
 
-/// `auth set-credential` — raw keychain write of a token bundle (rotation /
-/// headless). Expects a [`TokenSet`] JSON via `--stdin`/`--from-env`.
+/// Where a slot's tokens are, for messages.
+fn where_kept(slot: &Slot) -> String {
+    match slot {
+        Slot::Keychain(_) => "the OS keychain (piekstra.rhap)".into(),
+        Slot::Vault(entry) => format!("rhap's vault ({entry})"),
+    }
+}
+
+/// `auth set-credential` — raw write of a token bundle for the profile
+/// (rotation / headless). Expects a [`TokenSet`] JSON via `--stdin`/`--from-env`.
 pub fn set_credential(
     common: &CommonArgs,
-    creds: &CredentialStore,
+    stores: &Stores,
+    profile: &Profile,
     args: &SetCredentialArgs,
 ) -> Result<(), CliError> {
-    if credential::read_tokens(creds)?.is_some() && !args.overwrite {
+    if credential::read_tokens(stores, &profile.slot)?.is_some() && !args.overwrite {
         return Err(CliError::Usage(
             "a session is already stored; pass --overwrite to replace it".into(),
         ));
@@ -236,9 +276,15 @@ pub fn set_credential(
     let tokens = TokenSet::parse(secret.expose())?;
     // A plain `hold`, not `store_signin`: nobody signed in, and the bundle is still
     // wherever it was piped from, so a busy lock costs a retry and nothing more.
-    RefreshLock::for_binary(BIN)?.hold(|| credential::write_tokens(creds, &tokens))?;
+    profile
+        .lock()?
+        .hold(|| credential::write_tokens(stores, &profile.slot, &tokens))?;
     if !common.quiet {
-        eprintln!("token bundle stored in the OS keychain (piekstra.rhap)");
+        eprintln!(
+            "token bundle for profile `{}` stored in {}",
+            profile.name,
+            where_kept(&profile.slot)
+        );
     }
     Ok(())
 }

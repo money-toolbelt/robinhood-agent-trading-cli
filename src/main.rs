@@ -21,18 +21,21 @@ mod credential;
 mod discovery;
 mod mcp;
 mod oauth;
+mod profiles;
 mod token_refresh;
 
 use std::path::PathBuf;
 
 use crate::commands::Ctx;
 use crate::config::{Config, BIN};
+use crate::profiles::{Profile, Stores};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use pk_cli_auth::{LogoutArgs, SetCredentialArgs};
+use pk_cli_config::profile::command::ProfilesCommand;
+use pk_cli_config::profile::ProfileArg;
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{output, CliError, CommonArgs};
-use pk_cli_secrets::CredentialStore;
 
 /// Deterministic passthrough to Robinhood's official Agentic Trading MCP
 /// server (conforms to piekstra-cli/1). Write-capable: order commands use
@@ -43,10 +46,16 @@ struct Cli {
     #[command(flatten)]
     common: CommonArgs,
 
-    // There is deliberately NO global `--account`. Authentication is global, but
-    // the account is never ambient: an account-scoped command carries its own
-    // required `--account` (see `config.rs` for the rationale — a defaulted
-    // account is a wrong-account hazard under concurrent use).
+    /// `--profile <NAME>`: the Robinhood sign-in a command uses. Required by
+    /// every command that reads the session; no default, no environment
+    /// variable, and a lone profile is never picked.
+    #[command(flatten)]
+    profile: ProfileArg,
+
+    // There is deliberately NO global `--account`. The profile picks the
+    // sign-in, but the account is never ambient: an account-scoped command
+    // carries its own required `--account` (see `config.rs` for the rationale
+    // — a defaulted account is a wrong-account hazard under concurrent use).
     /// Override the config file location.
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
@@ -57,6 +66,10 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// The profiles (one Robinhood sign-in each) kept here: list, add, rename,
+    /// remove, adopt. Needs no --profile.
+    #[command(subcommand)]
+    Profiles(ProfilesCommand),
     /// OAuth login, session status, logout, and raw token write.
     #[command(subcommand)]
     Auth(AuthCmd),
@@ -152,7 +165,8 @@ enum Command {
     /// Non-secret settings.
     #[command(subcommand)]
     Config(ConfigCmd),
-    /// Serve read-only tools to Claude over MCP. No tool can place, change or cancel an order.
+    /// Serve read-only tools to Claude over MCP for one profile (`mcp --profile <NAME>`).
+    /// No tool can place, change or cancel an order. Listing the tools needs no profile.
     Mcp(pk_cli_mcp::McpArgs),
     /// Print a shell completion script.
     Completions { shell: Shell },
@@ -1343,38 +1357,82 @@ fn run(cli: &Cli) -> Result<(), CliError> {
         }
         Command::Info => return commands::misc::info(cli.common.json),
         // Before the config loads: listing the tools reads nothing, and a tool reads the config
-        // and the session on each call.
+        // and the profile's session on each call.
         Command::Mcp(args) => {
             let store = ConfigStore::new(BIN).with_override(cli.config.clone());
-            let creds = CredentialStore::for_binary(BIN);
-            let live = connector::Live::new(store, creds, cli.common.verbose);
-            return pk_cli_mcp::run(args, connector::RhapTools::new(live));
+            let profile = cli.profile.profile.clone();
+            let live = connector::Live::new(
+                store,
+                Stores::for_binary()?,
+                profile.clone(),
+                cli.common.verbose,
+            );
+            let tools = connector::RhapTools::new(live).signing_in_as(profile.as_deref());
+            return pk_cli_mcp::run(args, tools);
         }
         Command::Metrics(MetricsCmd::List) => {
             return commands::score::metrics_list(cli.common.json)
         }
+        // The embedded catalog: no session, no network.
+        Command::Tools(ToolsCmd::Show { name }) => {
+            return commands::tools::show(cli.common.json, name)
+        }
         _ => {}
     }
 
-    // Everything checkable from the arguments alone is checked here, so bad
-    // input fails the same way whether or not the machine has a session — and a
+    let store = ConfigStore::new(BIN).with_override(cli.config.clone());
+    let cfg: Config = store.load()?;
+
+    // Commands that touch no sign-in: the profiles themselves, and the config
+    // file's path and contents.
+    match &cli.command {
+        Command::Profiles(cmd) => {
+            let stores = Stores::for_binary()?;
+            return pk_cli_config::profile::command::run(
+                cmd,
+                &profiles::Host {
+                    config: &store,
+                    keychain: stores.keychain.as_ref(),
+                    vault: &stores.vault,
+                    quiet: cli.common.quiet,
+                },
+                &cli.common,
+            );
+        }
+        Command::Config(cmd @ (ConfigCmd::Path | ConfigCmd::Show))
+            if cli.profile.profile.is_none() =>
+        {
+            return commands::misc::config(&cli.common, &store, cfg, None, cmd_to_config_op(cmd));
+        }
+        _ => {}
+    }
+
+    // Every other command uses a profile's sign-in: `--profile` is checked first,
+    // against the config alone, so a missing or unknown name never reaches the
+    // keychain (exit 2, naming the profiles).
+    let profile = Profile::require(&cli.profile, &cfg)?;
+
+    // Everything checkable from the arguments alone is checked next, so bad
+    // input fails the same way whether or not the profile has a session — and a
     // write verb typo never reaches the keychain or the network (SPEC v1 §1.2).
     validate(&cli.command)?;
 
-    let store = ConfigStore::new(BIN).with_override(cli.config.clone());
-    let cfg: Config = store.load()?;
-    let creds = CredentialStore::for_binary(BIN);
+    let stores = Stores::for_binary()?;
 
     match &cli.command {
-        Command::Config(cmd) => {
-            commands::misc::config(&cli.common, &store, cfg, cmd_to_config_op(cmd))
-        }
-        Command::Auth(cmd) => auth_cmd(cli, cmd, &store, &creds, cfg),
+        Command::Config(cmd) => commands::misc::config(
+            &cli.common,
+            &store,
+            cfg,
+            Some(&profile),
+            cmd_to_config_op(cmd),
+        ),
+        Command::Auth(cmd) => auth_cmd(cli, cmd, &store, &stores, cfg, &profile),
         _ => {
             let ctx = Ctx {
                 common: &cli.common,
-                cfg: &cfg,
-                creds: &creds,
+                profile: &profile,
+                stores: &stores,
             };
             match &cli.command {
                 Command::Tools(cmd) => tools_cmd(&ctx, cmd),
@@ -1482,6 +1540,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
                 } => commands::call::call(&ctx, tool, args.as_deref(), *dry_run, *force),
                 // Dispatched above.
                 Command::Auth(_)
+                | Command::Profiles(_)
                 | Command::Config(_)
                 | Command::Completions { .. }
                 | Command::Info
@@ -2308,15 +2367,17 @@ fn auth_cmd(
     cli: &Cli,
     cmd: &AuthCmd,
     store: &ConfigStore,
-    creds: &CredentialStore,
+    stores: &Stores,
     cfg: Config,
+    profile: &Profile,
 ) -> Result<(), CliError> {
     match cmd {
         AuthCmd::Login(args) => commands::auth::login(
             &cli.common,
             store,
-            creds,
+            stores,
             cfg,
+            profile,
             &commands::auth::LoginInput {
                 port: args.port,
                 overwrite: args.overwrite,
@@ -2324,9 +2385,13 @@ fn auth_cmd(
                 no_verify: args.no_verify,
             },
         ),
-        AuthCmd::Status(args) => commands::auth::status(&cli.common, creds, args.verify),
-        AuthCmd::Logout(args) => commands::auth::logout(&cli.common, store, creds, args.forget),
-        AuthCmd::SetCredential(args) => commands::auth::set_credential(&cli.common, creds, args),
+        AuthCmd::Status(args) => commands::auth::status(&cli.common, stores, profile, args.verify),
+        AuthCmd::Logout(args) => {
+            commands::auth::logout(&cli.common, store, stores, profile, args.forget)
+        }
+        AuthCmd::SetCredential(args) => {
+            commands::auth::set_credential(&cli.common, stores, profile, args)
+        }
     }
 }
 

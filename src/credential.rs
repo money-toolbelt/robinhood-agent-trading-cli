@@ -1,20 +1,24 @@
 //! The one secret this CLI holds — the OAuth token bundle — and how it is
 //! parsed, persisted, and kept out of logs.
 //!
-//! The access token (short-lived) and refresh token are obtained by `rhap auth
-//! login` and rewritten every time the access token is refreshed. Both live in
-//! the OS keychain under `piekstra.rhap`, in a single `tokens` entry.
+//! The access token (short-lived) and refresh token are obtained by `rhap
+//! --profile <NAME> auth login` and rewritten every time the access token is
+//! refreshed. Both live in one entry, where the profile's
+//! [`Slot`] says: the keychain item `piekstra.rhap` / `tokens` for the profile
+//! that adopted the sign-in from before profiles, else rhap's vault entry
+//! `<profile>/tokens`.
 //!
 //! [`TokenSet`] implements [`std::fmt::Debug`] **by hand** so that a stray
 //! `{:?}` in a future debug session cannot print a bearer token to a terminal
 //! or a log file.
 
+use pk_cli_auth::profile::Slot;
 use pk_cli_core::CliError;
-use pk_cli_secrets::{CredentialStore, Secret};
+use pk_cli_secrets::Secret;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::KEYCHAIN_TOKENS;
+use crate::profiles::Stores;
 
 /// Treat an access token expiring within this many seconds as already gone, so
 /// a command doesn't start work that will 401 partway through.
@@ -29,7 +33,7 @@ pub const EXPIRY_SKEW_SECS: u64 = 60;
 /// Robinhood's refresh-token lifetime is not documented and not carried in the
 /// token response, so — unlike the Schwab CLI — no local refresh deadline is
 /// fabricated. A refresh that the server rejects surfaces as an ordinary auth
-/// error pointing at `rhap auth login`.
+/// error pointing at `rhap --profile <NAME> auth login`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TokenSet {
     pub access_token: String,
@@ -65,7 +69,7 @@ impl TokenSet {
     pub fn parse(raw: &str) -> Result<Self, CliError> {
         serde_json::from_str(raw).map_err(|e| {
             CliError::Auth(format!(
-                "stored token set is unreadable ({e}) — run `rhap auth login`"
+                "stored token set is unreadable ({e}) — run `rhap --profile <NAME> auth login`"
             ))
         })
     }
@@ -125,15 +129,34 @@ fn str_field(body: &Value, name: &str) -> Result<String, CliError> {
         })
 }
 
-pub fn read_tokens(creds: &CredentialStore) -> Result<Option<TokenSet>, CliError> {
-    match creds.get(KEYCHAIN_TOKENS)? {
+fn read_raw(stores: &Stores, slot: &Slot) -> Result<Option<Secret>, CliError> {
+    match slot {
+        Slot::Keychain(account) => stores.keychain.get(account),
+        Slot::Vault(entry) => stores.vault.get(entry),
+    }
+}
+
+pub fn read_tokens(stores: &Stores, slot: &Slot) -> Result<Option<TokenSet>, CliError> {
+    match read_raw(stores, slot)? {
         Some(s) => Ok(Some(TokenSet::parse(s.expose())?)),
         None => Ok(None),
     }
 }
 
-pub fn write_tokens(creds: &CredentialStore, tokens: &TokenSet) -> Result<(), CliError> {
-    creds.set(KEYCHAIN_TOKENS, &Secret::new(tokens.to_json()))
+pub fn write_tokens(stores: &Stores, slot: &Slot, tokens: &TokenSet) -> Result<(), CliError> {
+    let value = Secret::new(tokens.to_json());
+    match slot {
+        Slot::Keychain(account) => stores.keychain.set(account, &value),
+        Slot::Vault(entry) => stores.vault.put(entry, &value),
+    }
+}
+
+/// Remove the profile's token bundle. `true` when one was there.
+pub fn delete_tokens(stores: &Stores, slot: &Slot) -> Result<bool, CliError> {
+    match slot {
+        Slot::Keychain(account) => stores.keychain.delete(account),
+        Slot::Vault(entry) => stores.vault.delete(entry),
+    }
 }
 
 /// Look at the keychain without failing when it is unreachable.
@@ -141,10 +164,13 @@ pub fn write_tokens(creds: &CredentialStore, tokens: &TokenSet) -> Result<(), Cl
 /// SPEC v1 §1.2 requires `auth status` to work logged out, and that has to
 /// include the case where the keychain itself refuses. Returns the note to show
 /// the user alongside the DTO.
-pub fn peek(creds: &CredentialStore) -> (Option<Secret>, Option<String>) {
-    match creds.get(KEYCHAIN_TOKENS) {
+pub fn peek(stores: &Stores, slot: &Slot) -> (Option<Secret>, Option<String>) {
+    match read_raw(stores, slot) {
         Ok(v) => (v, None),
-        Err(e) => (None, Some(format!("could not read the keychain: {e}"))),
+        Err(e) => (
+            None,
+            Some(format!("could not read the stored session: {e}")),
+        ),
     }
 }
 

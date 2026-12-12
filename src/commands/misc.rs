@@ -6,6 +6,7 @@ use pk_cli_core::info::{AuthInfo, CliInfo};
 use pk_cli_core::{output, CliError, CommonArgs};
 
 use crate::config::{Config, BIN, KNOWN_KEYS, REPO};
+use crate::profiles::Profile;
 
 /// A `config` operation, decoupled from the clap enum.
 pub enum ConfigOp<'a> {
@@ -15,10 +16,15 @@ pub enum ConfigOp<'a> {
     Unset(&'a str),
 }
 
+/// `config`. `path` needs no profile; `show` shows the whole file, or with
+/// `--profile` that profile's effective settings; `set` and `unset` change the
+/// profile's settings and need `--profile` (`profile` is `None` only when it
+/// was not given, and then they fail as every account command does).
 pub fn config(
     common: &CommonArgs,
     store: &ConfigStore,
     mut cfg: Config,
+    profile: Option<&Profile>,
     op: ConfigOp<'_>,
 ) -> Result<(), CliError> {
     match op {
@@ -27,7 +33,11 @@ pub fn config(
             Ok(())
         }
         ConfigOp::Show => {
-            let v = serde_json::to_value(&cfg).unwrap_or_default();
+            let v = match profile {
+                Some(p) => serde_json::to_value(&p.settings),
+                None => serde_json::to_value(&cfg),
+            }
+            .unwrap_or_default();
             if common.json {
                 output::json(&v);
             } else {
@@ -36,22 +46,37 @@ pub fn config(
             Ok(())
         }
         ConfigOp::Set(key, value) => {
+            let p = profile.ok_or_else(needs_profile)?;
+            let mut settings = p.settings.clone();
             match key {
-                "client_id" => cfg.client_id = Some(value.to_string()),
+                "client_id" => settings.client_id = Some(value.to_string()),
                 // `account` is deliberately not a config key — it is required
                 // per-operation, never a stored default (see config.rs).
                 other => return Err(unknown_key(other)),
             }
+            cfg.set_settings(&p.name, &settings)?;
             store.save(&cfg)
         }
         ConfigOp::Unset(key) => {
+            let p = profile.ok_or_else(needs_profile)?;
+            let mut settings = p.settings.clone();
             match key {
-                "client_id" => cfg.client_id = None,
+                "client_id" => settings.client_id = None,
                 other => return Err(unknown_key(other)),
             }
+            cfg.set_settings(&p.name, &settings)?;
             store.save(&cfg)
         }
     }
+}
+
+/// Never reached through `main`, which requires the profile for `set` and
+/// `unset` before this runs.
+fn needs_profile() -> CliError {
+    CliError::Usage(format!(
+        "config set and unset change one profile's settings and need `--profile <NAME>`; \
+         `{BIN} profiles list` names them"
+    ))
 }
 
 fn unknown_key(key: &str) -> CliError {
@@ -77,7 +102,7 @@ pub fn info(json_mode: bool) -> Result<(), CliError> {
             // field a driver should trust. This credential is an OAuth 2.1 +
             // PKCE browser login against a dynamically-registered public client.
             method: "oauth2".into(),
-            login_hint: Some(format!("{BIN} auth login")),
+            login_hint: Some(format!("{BIN} --profile <NAME> auth login")),
         },
         &[
             "tools",
@@ -104,6 +129,7 @@ pub fn info(json_mode: bool) -> Result<(), CliError> {
             "ark",
             "call",
             "mcp",
+            "profiles",
         ],
     );
     let v = serde_json::to_value(&info).unwrap();

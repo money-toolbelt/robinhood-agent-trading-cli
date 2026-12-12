@@ -18,6 +18,18 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
+# The family's shared crates carry AGPL-3.0-only from cli-common v0.39.0 on.
+# Allowed for those crates by name only, so no other dependency can bring it in.
+exceptions = [
+    { allow = ["AGPL-3.0-only"], crate = "pk-cli-auth" },
+    { allow = ["AGPL-3.0-only"], crate = "pk-cli-buildinfo" },
+    { allow = ["AGPL-3.0-only"], crate = "pk-cli-config" },
+    { allow = ["AGPL-3.0-only"], crate = "pk-cli-core" },
+    { allow = ["AGPL-3.0-only"], crate = "pk-cli-http" },
+    { allow = ["AGPL-3.0-only"], crate = "pk-cli-mcp" },
+    { allow = ["AGPL-3.0-only"], crate = "pk-cli-secrets" },
+    { allow = ["AGPL-3.0-only"], crate = "pk-keyread" },
+]
 
 [bans]
 multiple-versions = "warn"

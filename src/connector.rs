@@ -12,11 +12,17 @@
 //! The account is never ambient, here as on the command line: a tool that reads an account
 //! takes it as a required argument, with no default and no setting.
 //!
+//! The server acts for one profile (one Robinhood sign-in), named when it starts: `rhap mcp
+//! --profile <NAME>`. Listing the tools needs none; a call on a server started without it, or for
+//! a profile that is not configured, is a usage error naming the profiles, before the keychain is
+//! read.
+//!
 //! The session is read once per tool call and is not held between calls. Listing the tools
 //! touches no credential. Results are what Robinhood returned: no capture of a live result is in
 //! this repo, so the tools do not guess at row fields. Concise drops nulls, empties and links,
 //! and neither format carries the server's `guide`, which is advice for a model that can trade.
 
+use pk_cli_config::profile::{self, ProfileName};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::dates::parse_iso;
 use pk_cli_core::CliError;
@@ -24,7 +30,6 @@ use pk_cli_mcp::{
     parse_args, ListArgs, Page, ResponseFormat, ResumeRequest, Server, ToolDef, ToolError,
     ToolOutput, Toolset,
 };
-use pk_cli_secrets::CredentialStore;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -32,8 +37,9 @@ use serde_json::{json, Map, Value};
 #[cfg(test)]
 use crate::catalog::{self, ToolKind};
 use crate::commands::mint_client;
-use crate::config::Config;
+use crate::config::{Config, BIN};
 use crate::mcp::McpClient;
+use crate::profiles::{Profile, Stores};
 
 pub const ACCOUNTS_TOOL: &str = "rhap_accounts";
 pub const PORTFOLIO_TOOL: &str = "rhap_portfolio";
@@ -107,6 +113,12 @@ impl Upstream {
 /// How a tool reaches Robinhood. [`Live`] is the real one; the tests answer from scrubbed
 /// fixtures.
 pub trait Source {
+    /// Whether the server can act for a sign-in at all; checked before every call, before the
+    /// keychain is read.
+    fn ready(&self) -> Result<(), ToolError> {
+        Ok(())
+    }
+
     /// One tool call's way to read Robinhood, which reads the session and holds it for that call.
     fn connect(&self) -> Result<Box<dyn Reader + '_>, CliError>;
 }
@@ -122,35 +134,77 @@ impl Reader for McpClient {
     }
 }
 
-type Connect = Box<dyn Fn(&ConfigStore) -> Result<McpClient, CliError> + Send + Sync>;
+type Connect = Box<dyn Fn(&Profile) -> Result<McpClient, CliError> + Send + Sync>;
 
-/// Robinhood's MCP server, through the keychain's session.
+/// Robinhood's MCP server, through the session of the profile the server was started for.
 pub struct Live {
     store: ConfigStore,
+    /// `--profile`, as given when the server started.
+    profile: Option<String>,
     connect: Connect,
 }
 
 impl Live {
-    pub fn new(store: ConfigStore, creds: CredentialStore, verbose: bool) -> Self {
+    pub fn new(store: ConfigStore, stores: Stores, profile: Option<String>, verbose: bool) -> Self {
         Self {
             store,
-            connect: Box::new(move |store| {
-                let config: Config = store.load().map_err(|_| {
-                    CliError::Other(
-                        "the rhap config file cannot be read; ask the user to run `rhap config \
-                         show` in a terminal and repair it, then call the tool again"
-                            .into(),
-                    )
-                })?;
-                mint_client(&config, &creds, verbose)
-            }),
+            profile,
+            connect: Box::new(move |profile| mint_client(profile, &stores, verbose)),
         }
+    }
+
+    fn config(&self) -> Result<Config, CliError> {
+        // No tool argument can fix a bad config file, and the error would name a path under
+        // the home directory, which the user's terminal can show.
+        self.store.load().map_err(|_| {
+            CliError::Other(
+                "the rhap config file cannot be read; ask the user to run `rhap config \
+                 show` in a terminal and repair it, then call the tool again"
+                    .into(),
+            )
+        })
+    }
+
+    /// `--profile` names a configured profile. Otherwise no call can succeed until the server
+    /// is started again, and the error says so, naming the profiles.
+    fn chosen(&self, cfg: &Config) -> Result<ProfileName, ToolError> {
+        let problem = match self.profile.as_deref() {
+            None => "was started without `--profile`".to_string(),
+            Some(given) => match profile::require(Some(given), &cfg.profiles, BIN) {
+                Ok(name) => return Ok(name),
+                Err(_) => format!("was started for profile `{given}`, which is not configured"),
+            },
+        };
+        let names: Vec<&str> = cfg.profiles.names().map(ProfileName::as_str).collect();
+        let names = if names.is_empty() {
+            "none yet".to_string()
+        } else {
+            names.join(", ")
+        };
+        Err(ToolError::usage(format!(
+            "this {BIN} MCP server {problem}, so it acts for no Robinhood sign-in (profiles: \
+             {names})"
+        ))
+        .with_fix(format!(
+            "Ask the user to start the server again as `{BIN} mcp --profile <NAME>`; calling \
+             again will not help"
+        )))
     }
 }
 
 impl Source for Live {
+    fn ready(&self) -> Result<(), ToolError> {
+        let cfg = self.config().map_err(ToolError::from)?;
+        self.chosen(&cfg).map(|_| ())
+    }
+
     fn connect(&self) -> Result<Box<dyn Reader + '_>, CliError> {
-        Ok(Box::new((self.connect)(&self.store)?))
+        let cfg = self.config()?;
+        let name = self
+            .chosen(&cfg)
+            .map_err(|e| CliError::Usage(e.message().to_string()))?;
+        let profile = Profile::of(&cfg, name)?;
+        Ok(Box::new((self.connect)(&profile)?))
     }
 }
 
@@ -560,11 +614,24 @@ pub struct AccountListOut {
 /// The toolset `rhap mcp` serves.
 pub struct RhapTools<S: Source> {
     source: S,
+    /// The command a tool error and the instructions name to sign in.
+    sign_in: Option<String>,
 }
 
 impl<S: Source> RhapTools<S> {
     pub fn new(source: S) -> Self {
-        Self { source }
+        Self {
+            source,
+            sign_in: None,
+        }
+    }
+
+    /// Name `profile`'s sign-in (`rhap --profile <NAME> auth login`) in the instructions and
+    /// in auth errors; `<NAME>` when the server was started without one.
+    pub fn signing_in_as(mut self, profile: Option<&str>) -> Self {
+        let shown = profile.filter(|p| !p.is_empty()).unwrap_or("<NAME>");
+        self.sign_in = Some(format!("{BIN} --profile {shown} auth login"));
+        self
     }
 
     /// One list page from where `page` says to start, reading Robinhood's pages until it has
@@ -798,7 +865,12 @@ fn json_map(value: Value) -> Map<String, Value> {
 
 impl<S: Source + Send + Sync> Toolset for RhapTools<S> {
     fn server(&self) -> Server {
-        Server::new("rhap", env!("CARGO_PKG_VERSION"), "Robinhood", "rhap").instructions(
+        let server = Server::new("rhap", env!("CARGO_PKG_VERSION"), "Robinhood", "rhap");
+        let server = match &self.sign_in {
+            Some(command) => server.sign_in_command(command.clone()),
+            None => server,
+        };
+        server.instructions(
             "These tools only read: no tool can place, change or cancel an order, exercise an \
              option, move money or change a watchlist, and a request to do any of that is one to \
              hand back to the user. Start with rhap_accounts. Every other account tool needs an \
@@ -866,6 +938,7 @@ impl<S: Source + Send + Sync> Toolset for RhapTools<S> {
     }
 
     async fn call(&self, name: &str, args: Value) -> Result<ToolOutput, ToolError> {
+        self.source.ready()?;
         match name {
             ACCOUNTS_TOOL => self.accounts(args),
             PORTFOLIO_TOOL => self.portfolio(args),

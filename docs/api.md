@@ -64,8 +64,9 @@ Key facts the code depends on:
   `S256`, discovery **refuses** rather than sending a plain code.
 - **Public client — no secret.** `token_endpoint_auth_methods_supported` is
   `["none"]`, so there is no client secret to store. The `client_id` from
-  dynamic registration is a *public* identifier and lives in `config.json`, not
-  the keychain.
+  dynamic registration is a *public* identifier and lives in `config.json`
+  under the profile (`profiles.<NAME>.client_id`), not the keychain. A profile's
+  refresh token was issued to its own client id, so each profile keeps its own.
 - **Resource indicator (RFC 8707).** The MCP endpoint URL is sent as `resource`
   on both the authorization and token requests, binding the token to this
   resource. Discovery also asserts the metadata's `resource` matches the
@@ -78,13 +79,15 @@ Key facts the code depends on:
 
 ## 3. The login flow (owner-run)
 
-`rhap auth login` runs the authorization-code-with-PKCE flow:
+`rhap --profile <NAME> auth login` runs the authorization-code-with-PKCE flow
+for that profile (`rhap profiles add <NAME>` first):
 
 1. Bind a loopback listener on `127.0.0.1:<port>` (`--port 0` = ephemeral);
    the redirect is `http://127.0.0.1:<port>/callback`.
 2. **RFC 7591 dynamic client registration** — `POST` the `registration_endpoint`
    with `{client_name, redirect_uris, token_endpoint_auth_method: "none",
-   grant_types, response_types, scope}`; store the returned `client_id`.
+   grant_types, response_types, scope}`; store the returned `client_id` under
+   the profile.
 3. Build the authorization URL (`response_type=code`, `client_id`,
    `redirect_uri`, `code_challenge`, `code_challenge_method=S256`, `state`,
    `scope=internal`, `resource`). Print it; open the browser best-effort.
@@ -92,18 +95,22 @@ Key facts the code depends on:
    `state` (CSRF guard) and extracts the code.
 5. **Token exchange** — `POST` the `token_endpoint`
    (`grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`,
-   `code_verifier`, `resource`). Store the token bundle in the keychain.
+   `code_verifier`, `resource`). Store the token bundle where the profile keeps
+   it (§3.1).
 6. Verify with one `tools/list` call.
 
 Refresh (`grant_type=refresh_token`, `client_id`, `scope`, `resource`) happens
 automatically when a stored access token is at/near expiry. Robinhood's
 refresh-token lifetime is **undocumented and not carried in the response**, so —
 unlike the Schwab CLI — rhap fabricates no local refresh deadline; a rejected
-refresh surfaces as an auth error pointing back at `auth login`.
+refresh surfaces as an auth error pointing back at `rhap --profile <NAME> auth
+login`.
 
-Refresh is serialised across processes: an exclusive lock on
-`~/.config/rhap/token-refresh.lock` (`pk_cli_auth::refresh_lock`, an empty file,
-whatever `--config` or `XDG_CONFIG_HOME` say), then the tokens are re-read, and
+Refresh is serialised across processes, per profile: an exclusive lock on
+`~/.config/rhap/token-refresh.lock` for the adopted profile (the file every rhap
+before profiles took) and `~/.config/rhap/token-refresh.<NAME>.lock` for any other
+(`pk_cli_auth::refresh_lock`, an empty file, whatever `--config` or
+`XDG_CONFIG_HOME` say), then the tokens are re-read, and
 the refresh runs only if they are still expired. A process that waited on the
 lock uses the token the holder just stored instead of spending the refresh
 token again. A wait is bounded at 75 s, then exit 5 naming the lock with nothing
@@ -111,8 +118,8 @@ sent: no order or read has started, so it is safe to retry, and the error says s
 A lock file that cannot be created or locked is exit 1.
 
 `auth login` checks the lock before the browser opens and holds it around its
-keychain write only. `auth set-credential` parses its input, then holds it around
-the write. `auth logout` deletes through `forget_for_binary`, so the delete runs
+write only. `auth set-credential` parses its input, then holds it around the
+write. `auth logout` deletes through `RefreshLock::forget`, so the delete runs
 even if the lock is unavailable.
 
 Whether Robinhood retires a spent refresh token or revokes a session when one is
@@ -120,12 +127,32 @@ reused is not established. What the lock protects for certain is two running
 copies both renewing. It only excludes copies that take it: 0.3.1 locks the same
 file unless `XDG_CONFIG_HOME` is set, and waits on it without a bound.
 
+### 3.1 Profiles and where the tokens are
+
+Every command that uses a sign-in takes the global `--profile <NAME>` (cli-common
+DESIGN.md §2.5): no default, no environment variable, no config value, and a lone
+profile is never picked. Without it the command exits 2 listing the profiles,
+before any keychain read or request. Robinhood's agentic server answers nothing
+without a sign-in, so every command that calls it (market data included) needs
+one; `tools show`, `metrics list`, `info`, `completions`, `config path|show`,
+`profiles …` and `mcp`'s tool listing need none.
+
+| Profile | Token bundle | Client id |
+| --- | --- | --- |
+| adopted (`rhap profiles adopt <NAME>`): the sign-in kept before 0.5 | keychain `piekstra.rhap` / `tokens`, where it always was | top-level `client_id` until a login or `config set` moves it under the profile |
+| added since (`rhap profiles add <NAME>`) | vault entry `<NAME>/tokens` in `~/.config/rhap/vault/`, sealed with the vault's key (keychain `piekstra.rhap` / `vault-key`) | `profiles.<NAME>.client_id` |
+
+`adopt` checks for the old item with a quiet read (`get_quiet`), which raises no
+dialog, and records only where it is. `profiles rename` moves vault entries and
+leaves an adopted item in place; `profiles remove` deletes the profile's vault
+entries, or the adopted item and the top-level client id.
+
 ## 4. Tool surface and the CLI mapping
 
 The live server exposes **54 tools** (introspected 2026-08-27). **All 54 are
 reachable through a typed command**, and the generic `rhap call <tool>` is a
 backstop for anything a future server adds. The full tool → command map is in
-**§7**; the core surface:
+**§7**; the core surface (each needs `--profile <NAME>` except `tools show`):
 
 | CLI command | MCP tool(s) | `--account` | Mutating |
 | --- | --- | --- | --- |
@@ -149,7 +176,9 @@ A request carrying a credential (the bearer token, or a code or refresh token in
 redirect only on the same host, over https, since reqwest re-sends a body on a 307 or 308. Discovery
 documents carry none, so they may move host, though never off https.
 
-`rhap mcp` serves its own five read-only tools from eleven of these (`src/connector.rs`). It drops
+`rhap mcp --profile <NAME>` serves its own five read-only tools from eleven of these
+(`src/connector.rs`), for that profile's sign-in. Started without `--profile`, or for one not
+configured, it lists the tools and answers each call with a usage error naming the profiles. It drops
 `result.guide`, which advises a model on Robinhood's own tools including those that trade. A list's
 `result.data` holds its rows under a name that varies by tool, and `next` is a URL whose `cursor`
 parameter reads on; that cursor marks a whole page, so the tools' own cursor also holds what the
@@ -158,13 +187,13 @@ rather than name fields, and a shape they cannot place fails rather than reading
 
 ### The account is required per-operation — never ambient (hard rule)
 
-Authentication is global (one OAuth session in the keychain serves the machine),
-but **the account is not**. Any command that acts against a specific account —
+The profile picks the sign-in (one OAuth session reads every linked account),
+but **the account is not picked by anything**. Any command that acts against a specific account —
 `positions list`, `orders list`, `order place`, `order cancel` — takes a
 **required `--account <ID>`** on that invocation. There is **no** global
 `--account`, **no** `RHAP_ACCOUNT` env var, **no** `config` key, and **no**
 fallback of any kind. `accounts list`, `quotes get`, and `tools list` are not
-account-scoped and take no account.
+account-scoped and take no account (they still need `--profile`).
 
 This is a deliberate safety rule. An ambient/default account is a wrong-account
 hazard under concurrent CLI use: two commands running at once, a stale exported
@@ -255,8 +284,8 @@ CLI mapping notes:
   single JSON object and others with an event stream. Parse by `Content-Type`,
   not by assumption.
 - **The token is a bearer credential.** It reads across every account and writes
-  to the Agentic account. It lives only in the keychain (`piekstra.rhap`), is
-  never logged, and `--verbose` prints methods and ids, never the token.
+  to the Agentic account. It lives only in the keychain (`piekstra.rhap`) or in
+  rhap's vault under that keychain's key (§3.1), is never logged, and `--verbose` prints methods and ids, never the token.
 
 ## 7. Complete tool → command map (all 54 tools, schemas VERIFIED-live 2026-08-27)
 
