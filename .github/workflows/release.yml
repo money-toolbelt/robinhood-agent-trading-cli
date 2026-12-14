@@ -185,7 +185,7 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           stage="$RUNNER_TEMP/rhap"
           mkdir -p "$stage/server/linux"
-          cp packaging/mcpb/manifest.json LICENSE-MIT LICENSE-APACHE "$stage/"
+          cp packaging/mcpb/manifest.json LICENSE "$stage/"
           cp bin/universal-apple-darwin/rhap "$stage/server/rhap"
           cp bin/x86_64-pc-windows-msvc/rhap.exe "$stage/server/rhap.exe"
           cp bin/x86_64-unknown-linux-gnu/rhap "$stage/server/linux/rhap"
