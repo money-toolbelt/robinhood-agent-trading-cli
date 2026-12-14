@@ -3,6 +3,11 @@
 All notable changes to `rhap` are documented here. Newest first. The project follows
 [SemVer](https://semver.org/); until 1.0, minors carry the breaking-change signal.
 
+## Unreleased
+
+- Licensed under AGPL-3.0-only, from MIT OR Apache-2.0. Releases up to and
+  including v0.4.0 keep MIT OR Apache-2.0.
+
 ## 0.4.0 — 2026-11-03
 
 - `rhap mcp`: five read-only tools for Claude: `rhap_accounts`, `rhap_portfolio`,
